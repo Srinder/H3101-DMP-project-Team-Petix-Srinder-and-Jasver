@@ -146,9 +146,14 @@ class FinMarkCleaner:
 class FinMarkPipeline:
     """Load, clean, engineer, validate, and export FinMark analysis tables."""
 
-    def __init__(self, base_dir: Path, cleaner: FinMarkCleaner | None = None) -> None:
+    def __init__(
+        self,
+        base_dir: Path,
+        cleaner: FinMarkCleaner | None = None,
+        output_dir: Path | None = None,
+    ) -> None:
         self.raw_dir = base_dir / "Data" / "Raw Data"
-        self.clean_dir = base_dir / "Data" / "Clean"
+        self.clean_dir = output_dir or (base_dir / "Data" / "Clean")
         self.cleaner = cleaner or FinMarkCleaner()
 
     def load_raw(self) -> DatasetBundle:
@@ -168,12 +173,46 @@ class FinMarkPipeline:
         )
 
     def engineer_customer_features(self, bundle: DatasetBundle) -> pd.DataFrame:
-        """Aggregate feedback and transaction behavior to one row per customer."""
-        feedback_features = bundle.feedback.groupby("Customer_ID", as_index=False).agg(
-            Feedback_Count=("Customer_ID", "size"),
-            Average_Satisfaction_Score=("Satisfaction_Score_Clean", "mean"),
-            Average_Likelihood_to_Recommend=("Likelihood_to_Recommend", "mean"),
-            Invalid_Satisfaction_Count=("Satisfaction_Score_Invalid_Flag", "sum"),
+        """Create one customer row while keeping the two survey measures distinct."""
+        feedback_for_features = bundle.feedback[[
+            "Customer_ID",
+            "Satisfaction_Score",
+            "Likelihood_to_Recommend",
+        ]].copy()
+        feedback_for_features["_Valid_Satisfaction"] = feedback_for_features[
+            "Satisfaction_Score"
+        ].where(feedback_for_features["Satisfaction_Score"].between(1, 10))
+        feedback_for_features["_Valid_Recommendation"] = feedback_for_features[
+            "Likelihood_to_Recommend"
+        ].where(feedback_for_features["Likelihood_to_Recommend"].between(1, 10))
+
+        feedback_features = feedback_for_features.groupby("Customer_ID", as_index=False).agg(
+            Feedback_Record_Count=("Customer_ID", "size"),
+            Satisfaction_Response_Count=("_Valid_Satisfaction", "count"),
+            Satisfaction_Score_Median=("_Valid_Satisfaction", "median"),
+            Satisfaction_Score_Std=("_Valid_Satisfaction", lambda values: values.std(ddof=0)),
+            Satisfaction_Low_Score_Rate=(
+                "_Valid_Satisfaction",
+                lambda values: (
+                    (values <= 5).sum() / values.notna().sum()
+                    if values.notna().any()
+                    else float("nan")
+                ),
+            ),
+            Recommendation_Response_Count=("_Valid_Recommendation", "count"),
+            Likelihood_to_Recommend_Median=("_Valid_Recommendation", "median"),
+            Likelihood_to_Recommend_Std=(
+                "_Valid_Recommendation",
+                lambda values: values.std(ddof=0),
+            ),
+            Recommendation_Low_Score_Rate=(
+                "_Valid_Recommendation",
+                lambda values: (
+                    (values <= 5).sum() / values.notna().sum()
+                    if values.notna().any()
+                    else float("nan")
+                ),
+            ),
         )
         transaction_features = bundle.transactions.groupby("Customer_ID", as_index=False).agg(
             Transaction_Count=("Transaction_ID", "size"),
@@ -196,13 +235,24 @@ class FinMarkPipeline:
             how="outer",
             validate="one_to_one",
         )
-        for column in ("Feedback_Count", "Transaction_Count"):
+        for column in (
+            "Feedback_Record_Count",
+            "Satisfaction_Response_Count",
+            "Recommendation_Response_Count",
+            "Transaction_Count",
+            "Transaction_Type_Count",
+            "Imputed_Transaction_Amount_Count",
+            "IQR_Transaction_Outlier_Count",
+        ):
             features[column] = features[column].fillna(0).astype("int64")
         features = features.sort_values("Customer_ID").reset_index(drop=True)
         bundle.audit_log.append(
-            f"features: created {len(features)} customer-level rows from feedback and transactions; "
-            "aggregated before joining to avoid one-to-many row multiplication; product catalog kept "
-            "separate because source activity tables have no Product_ID key"
+            f"features: created {len(features)} customer-level rows; satisfaction and recommendation "
+            "summarized independently from valid original responses using response count, median, "
+            "population standard deviation, and proportion scoring 1-5; no rating averages or "
+            "combined score; imputed satisfaction values excluded from customer rating summaries; "
+            "feedback and transactions aggregated before joining; product catalog kept separate "
+            "because activity tables have no Product_ID key"
         )
         return features
 
@@ -215,6 +265,43 @@ class FinMarkPipeline:
                 "Transaction_ID"
             ].is_unique,
             "customer features have unique Customer_ID": customer_features["Customer_ID"].is_unique,
+            "customer feedback response counts reconcile": customer_features[
+                "Feedback_Record_Count"
+            ].sum()
+            == len(bundle.feedback),
+            "valid satisfaction response counts reconcile": customer_features[
+                "Satisfaction_Response_Count"
+            ].sum()
+            == int(bundle.feedback["Satisfaction_Score"].between(1, 10).sum()),
+            "recommendation response counts reconcile": customer_features[
+                "Recommendation_Response_Count"
+            ].sum()
+            == int(bundle.feedback["Likelihood_to_Recommend"].between(1, 10).sum()),
+            "satisfaction and recommendation use separate summaries": not {
+                "Average_Satisfaction_Score",
+                "Average_Likelihood_to_Recommend",
+            }.intersection(customer_features.columns),
+            "feedback medians are within their 1..10 scales": all(
+                customer_features[column].dropna().between(1, 10).all()
+                for column in (
+                    "Satisfaction_Score_Median",
+                    "Likelihood_to_Recommend_Median",
+                )
+            ),
+            "feedback variability values are nonnegative": all(
+                customer_features[column].dropna().ge(0).all()
+                for column in (
+                    "Satisfaction_Score_Std",
+                    "Likelihood_to_Recommend_Std",
+                )
+            ),
+            "low-score rates are between zero and one": all(
+                customer_features[column].dropna().between(0, 1).all()
+                for column in (
+                    "Satisfaction_Low_Score_Rate",
+                    "Recommendation_Low_Score_Rate",
+                )
+            ),
             "clean satisfaction scores are within 1..10 or missing": bundle.feedback[
                 "Satisfaction_Score_Clean"
             ].dropna().between(1, 10).all(),
@@ -231,16 +318,29 @@ class FinMarkPipeline:
         return [f"PASS — {name}" for name in checks]
 
     def save_clean(
-        self, bundle: DatasetBundle, customer_features: pd.DataFrame | None = None
+        self,
+        bundle: DatasetBundle,
+        customer_features: pd.DataFrame | None = None,
+        filenames: dict[str, str] | None = None,
     ) -> None:
         self.clean_dir.mkdir(parents=True, exist_ok=True)
-        bundle.feedback.to_csv(self.clean_dir / "Customer_Feedback_Data_clean.csv", index=False)
-        bundle.products.to_csv(self.clean_dir / "Product_Offering_Data_clean.csv", index=False)
-        bundle.transactions.to_csv(self.clean_dir / "Transaction_Data_clean.csv", index=False)
+        export_names = {
+            "feedback": "Customer_Feedback_Data_clean.csv",
+            "products": "Product_Offering_Data_clean.csv",
+            "transactions": "Transaction_Data_clean.csv",
+            "features": "Customer_Features_prepared.csv",
+        }
+        if filenames:
+            unknown_names = filenames.keys() - export_names.keys()
+            if unknown_names:
+                raise ValueError(f"Unknown export dataset names: {sorted(unknown_names)}")
+            export_names.update(filenames)
+
+        bundle.feedback.to_csv(self.clean_dir / export_names["feedback"], index=False)
+        bundle.products.to_csv(self.clean_dir / export_names["products"], index=False)
+        bundle.transactions.to_csv(self.clean_dir / export_names["transactions"], index=False)
         if customer_features is not None:
-            customer_features.to_csv(
-                self.clean_dir / "Customer_Features_prepared.csv", index=False
-            )
+            customer_features.to_csv(self.clean_dir / export_names["features"], index=False)
         (self.clean_dir / "cleaning_audit.txt").write_text(
             "\n".join(bundle.audit_log) + "\n", encoding="utf-8"
         )
