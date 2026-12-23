@@ -1,0 +1,10 @@
+feedback: removed 81 exact duplicate rows; 5050 -> 4969 rows; flagged 100 missing and 10 out-of-range satisfaction scores; imputed invalid/missing scores with valid-score median (6.0); flagged 0 missing and 0 invalid recommendation scores
+products: removed 5 exact duplicate rows; 15 -> 10 rows; dropped all-null columns ['Target_Age_Group']
+transactions: removed 50 exact duplicate rows; 5050 -> 5000 rows; flagged 0 invalid dates, 100 missing amounts, and 10 IQR outliers; imputed missing amounts with transaction-type median (global median fallback); outlier amounts were retained
+features: created 1000 customer-level rows from feedback and transactions; aggregated before joining to avoid one-to-many row multiplication; product catalog kept separate because source activity tables have no Product_ID key
+validation: PASS — clean feedback has no exact duplicate rows
+validation: PASS — clean products have unique Product_ID
+validation: PASS — clean transactions have unique Transaction_ID
+validation: PASS — customer features have unique Customer_ID
+validation: PASS — clean satisfaction scores are within 1..10 or missing
+validation: PASS — imputed transaction amounts are nonnegative or missing
